@@ -144,7 +144,12 @@ npm run db:seed
 ```
 The API also checks and creates any missing tables at startup. The seed command creates the platform admin using `ADMIN_EMAIL` and `ADMIN_PASSWORD`, plus the demo organization and event.
 
-For Render, use `npm install --include=dev && npm run build` as the build command and `npm run seed && npm start` as the start command. Set `DATABASE_URL`, `JWT_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, and `CLIENT_URL` in Render's environment. Do not use the example admin password in production.
+For Render, keep the service root directory set to `server` and use:
+
+- **Build command:** `npm install --include=dev && npm run build`
+- **Start command:** `npm run seed && npm start`
+
+Remove any old `npx prisma generate` or `prisma db push` commands from Render settings; this backend uses Neon SQL directly and no longer includes Prisma. Set `DATABASE_URL`, `JWT_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, and `CLIENT_URL` in Render's environment. Do not use the example admin password in production.
 
 ### 4. Run Development Servers
 ```bash
