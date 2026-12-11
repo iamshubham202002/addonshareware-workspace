@@ -14,7 +14,7 @@ Built for the **Addon Shareware Private Limited** hiring assignment.
 | **Drag & Drop** | `@dnd-kit/core` + `@dnd-kit/sortable` | Accessible, lightweight drag-and-drop section reordering alongside keyboard/click up-down controls. |
 | **QR Codes** | `qrcode` (server) & `qrcode.react` (client) | Generates verifiable entry QR passes on confirmation emails, confirmation screen, and downloadable PNG cards. |
 | **Backend** | Node.js + Express + TypeScript + Zod | Explicit REST endpoints, clean middleware pipeline for JWT auth & Multer uploads, and shared server-side validation. |
-| **Database & ORM** | Prisma ORM + SQLite (`dev.db`) | **Zero-config local setup** (no external DB daemon required to run or test), clean relational integrity, atomic transactions (`prisma.$transaction`) for seat capacity checks, and easy migration to PostgreSQL by updating the Prisma `provider` and `DATABASE_URL`. |
+| **Database & ORM** | Prisma ORM + PostgreSQL | A relational database fits the organization, event, ticket, and registration relationships. Prisma transactions keep registration capacity checks atomic; PostgreSQL can be hosted separately from the API service. |
 | **Email** | Nodemailer | Supports real SMTP (`Gmail`, `Resend`, `SendGrid`, `Mailtrap`) via `.env`, and automatically falls back to an Ethereal sandbox / console preview when SMTP credentials are omitted. |
 | **File Storage** | Local Disk (`server/uploads/` via Multer) | Zero external cloud account setup required; serves uploaded logos, banners, speaker photos, and participant documents via `/uploads/*`. |
 | **Testing** | Vitest + Supertest | Tests authentication, server-side tenant isolation, dynamic form validation, seat capacity enforcement, CSV export, and admin moderation. |
@@ -121,12 +121,14 @@ erDiagram
 ### Prerequisites
 - Node.js **v20+** (tested on Node v26.14.0)
 - npm **v10+**
+- PostgreSQL, either locally or through a hosted provider
 
 ### 1. Configure Environment Variables
-Copy `.env.example` to `server/.env` (a default `server/.env` is already configured for local development):
+Copy `.env.example` to `server/.env` and set `DATABASE_URL` to your PostgreSQL connection string:
 ```bash
 cp .env.example server/.env
 ```
+For a free deployment, use a hosted PostgreSQL provider and set the same connection string as the Render `DATABASE_URL` environment variable. The database is independent of Render's local filesystem, so it does not require a Render disk.
 > Leave `SMTP_HOST` empty to use the built-in Ethereal sandbox preview, or fill in your Gmail/Mailtrap/Resend SMTP credentials.
 
 ### 2. Install Dependencies
@@ -206,7 +208,7 @@ npm run build
 - **Skipped**: None of the Core or listed Bonus modules were skipped.
 - **Known Issues / Trade-offs**:
   - Uploaded files are stored locally in `server/uploads/`; on ephemeral serverless hosting (like Vercel), persistent storage (S3/Cloudinary) would be needed.
-  - SQLite is used by default for frictionless local evaluation; high-concurrency production deployments should switch the Prisma datasource provider to PostgreSQL.
+  - Existing data in the previous local SQLite database is not copied automatically to PostgreSQL.
 
 ---
 
