@@ -1,0 +1,17 @@
+{
+  "name": "eventcraft-platform",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Full-stack Event Management & Registration Platform (Addon Shareware Hiring Assignment)",
+  "scripts": {
+    "install:all": "npm install && npm --prefix server install && npm --prefix client install",
+    "dev": "concurrently -n \"SERVER,CLIENT\" -c \"cyan,magenta\" \"npm --prefix server run dev\" \"npm --prefix client run dev\"",
+    "build": "npm --prefix server run build && npm --prefix client run build",
+    "db:push": "npm --prefix server run db:push",
+    "db:seed": "npm --prefix server run seed",
+    "test": "npm --prefix server test && npm --prefix client test"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}
