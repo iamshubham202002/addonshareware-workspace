@@ -207,7 +207,7 @@ npm run build
 ### Features Skipped & Known Issues
 - **Skipped**: None of the Core or listed Bonus modules were skipped.
 - **Known Issues / Trade-offs**:
-  - Uploaded files are stored locally in `server/uploads/`; on ephemeral serverless hosting (like Vercel), persistent storage (S3/Cloudinary) would be needed.
+  - Uploaded files use local filesystem storage (`server/uploads/` locally and `/tmp/uploads` on the free Render deployment), so they may disappear after a restart or redeploy. Use persistent storage or a cloud file service such as S3/Cloudinary for durable uploads.
   - Existing data in the previous local SQLite database is not copied automatically to PostgreSQL.
 
 ---
