@@ -1,7 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { env } from '../config/env.js';
-import { prisma } from '../config/prisma.js';
+import { query } from '../db/client.js';
 
 export interface AuthTokenPayload {
   sub: string;
@@ -58,10 +58,15 @@ export async function requireOrg(req: Request, res: Response, next: NextFunction
       return;
     }
 
-    const org = await prisma.organization.findUnique({
-      where: { id: decoded.sub },
-      select: { id: true, name: true, email: true, isActive: true },
-    });
+    const [org] = await query<{
+      id: string;
+      name: string;
+      email: string;
+      isActive: boolean;
+    }>(
+      'SELECT "id", "name", "email", "isActive" FROM "Organization" WHERE "id" = $1',
+      [decoded.sub]
+    );
 
     if (!org) {
       res.status(401).json({ error: 'Organization account no longer exists.' });
@@ -96,10 +101,10 @@ export async function requireAdmin(req: Request, res: Response, next: NextFuncti
       return;
     }
 
-    const admin = await prisma.adminUser.findUnique({
-      where: { id: decoded.sub },
-      select: { id: true, name: true, email: true },
-    });
+    const [admin] = await query<{ id: string; name: string; email: string }>(
+      'SELECT "id", "name", "email" FROM "AdminUser" WHERE "id" = $1',
+      [decoded.sub]
+    );
 
     if (!admin) {
       res.status(401).json({ error: 'Admin account not found.' });

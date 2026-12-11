@@ -1,6 +1,6 @@
 import { Router, Request, Response } from 'express';
 import crypto from 'crypto';
-import { prisma } from '../config/prisma.js';
+import { query, withTransaction } from '../db/client.js';
 import { uploadParticipantFiles } from '../middleware/upload.js';
 import { sendRegistrationConfirmationEmail } from '../services/email.service.js';
 import { generateQrDataUrl } from '../services/qr.service.js';
@@ -8,6 +8,69 @@ import { FormField, LandingPageConfig } from '../types/event.js';
 import { validateDynamicSubmission } from '../utils/validation.js';
 
 const router = Router();
+
+type PublicTicket = {
+  id: string;
+  name: string;
+  description: string | null;
+  quantity: number;
+  sortOrder: number;
+  _count: { registrations: number };
+};
+
+type PublicEvent = Record<string, unknown> & {
+  id: string;
+  slug: string;
+  name: string;
+  status: string;
+  takenDownReason: string | null;
+  maxCapacity: number;
+  eventDate: Date;
+  startTime: string;
+  endTime: string;
+  mode: string;
+  venue: string;
+  registrationStart: Date;
+  registrationEnd: Date;
+  galleryImages: string;
+  formSchema: string;
+  organization: { id: string; name: string; logoUrl: string | null; description?: string; isActive: boolean };
+  ticketCategories: PublicTicket[];
+  _count: { registrations: number };
+};
+
+async function loadEventBy(
+  column: 'slug' | 'id',
+  value: string
+): Promise<PublicEvent | null> {
+  const [row] = await query<Record<string, unknown>>(
+    `SELECT e.*,
+       json_build_object(
+         'id', o."id", 'name', o."name", 'logoUrl', o."logoUrl",
+         'description', o."description", 'isActive', o."isActive"
+       ) AS organization,
+       (SELECT COUNT(*)::int FROM "Registration" r WHERE r."eventId" = e."id") AS registration_count
+     FROM "Event" e JOIN "Organization" o ON o."id" = e."organizationId"
+     WHERE e."${column}" = $1`,
+    [value]
+  );
+  if (!row) return null;
+  const categories = await query<Record<string, unknown>>(
+    `SELECT t.*,
+       (SELECT COUNT(*)::int FROM "Registration" r WHERE r."ticketCategoryId" = t."id") AS registration_count
+     FROM "TicketCategory" t WHERE t."eventId" = $1 ORDER BY t."sortOrder" ASC`,
+    [row.id]
+  );
+  return {
+    ...row,
+    organization: row.organization as PublicEvent['organization'],
+    ticketCategories: categories.map((ticket) => ({
+      ...ticket,
+      _count: { registrations: Number(ticket.registration_count) },
+    })) as PublicTicket[],
+    _count: { registrations: Number(row.registration_count) },
+  } as PublicEvent;
+}
 
 function parseJsonSafe<T>(value: string, fallback: T): T {
   try {
@@ -93,39 +156,17 @@ function getRegistrationAvailability(event: {
 
 router.get('/events', async (_req: Request, res: Response) => {
   try {
-    const events = await prisma.event.findMany({
-      where: {
-        status: 'PUBLISHED',
-        organization: { isActive: true },
-      },
-      orderBy: { eventDate: 'asc' },
-      include: {
-        organization: { select: { id: true, name: true, logoUrl: true } },
-        ticketCategories: {
-          orderBy: { sortOrder: 'asc' },
-          include: { _count: { select: { registrations: true } } },
-        },
-        _count: { select: { registrations: true } },
-      },
-    });
-
-    const formatted = events.map((ev) => ({
-      id: ev.id,
-      slug: ev.slug,
-      name: ev.name,
-      description: ev.description,
-      category: ev.category,
-      eventDate: ev.eventDate,
-      startTime: ev.startTime,
-      endTime: ev.endTime,
-      mode: ev.mode,
-      venue: ev.venue,
-      bannerUrl: ev.bannerUrl,
-      logoUrl: ev.logoUrl,
-      maxCapacity: ev.maxCapacity,
-      remainingCapacity: Math.max(0, ev.maxCapacity - ev._count.registrations),
-      organization: ev.organization,
-    }));
+    const formatted = await query<Record<string, unknown>>(
+      `SELECT e."id", e."slug", e."name", e."description", e."category", e."eventDate",
+        e."startTime", e."endTime", e."mode", e."venue", e."bannerUrl", e."logoUrl",
+        e."maxCapacity",
+        GREATEST(0, e."maxCapacity" - (SELECT COUNT(*)::int FROM "Registration" r WHERE r."eventId" = e."id"))
+          AS "remainingCapacity",
+        json_build_object('id', o."id", 'name', o."name", 'logoUrl', o."logoUrl") AS organization
+       FROM "Event" e JOIN "Organization" o ON o."id" = e."organizationId"
+       WHERE e."status" = 'PUBLISHED' AND o."isActive" = TRUE
+       ORDER BY e."eventDate" ASC`
+    );
 
     res.json({ events: formatted });
   } catch (err) {
@@ -136,19 +177,7 @@ router.get('/events', async (_req: Request, res: Response) => {
 
 router.get('/events/:slug', async (req: Request, res: Response) => {
   try {
-    const event = await prisma.event.findUnique({
-      where: { slug: String(req.params.slug) },
-      include: {
-        organization: {
-          select: { id: true, name: true, logoUrl: true, description: true, isActive: true },
-        },
-        ticketCategories: {
-          orderBy: { sortOrder: 'asc' },
-          include: { _count: { select: { registrations: true } } },
-        },
-        _count: { select: { registrations: true } },
-      },
-    });
+    const event = await loadEventBy('slug', String(req.params.slug));
 
     if (!event) {
       res.status(404).json({ error: 'Event not found.' });
@@ -186,14 +215,14 @@ router.get('/events/:slug', async (req: Request, res: Response) => {
         contactPhone: event.contactPhone,
         bannerUrl: event.bannerUrl,
         logoUrl: event.logoUrl,
-        galleryImages: parseJsonSafe<string[]>(event.galleryImages, []),
+        galleryImages: parseJsonSafe<string[]>(String(event.galleryImages), []),
         promoVideoUrl: event.promoVideoUrl,
         status: event.status,
         maxCapacity: event.maxCapacity,
         registrationStart: event.registrationStart,
         registrationEnd: event.registrationEnd,
-        landingPageConfig: parseJsonSafe<LandingPageConfig | null>(event.landingPageConfig, null),
-        formSchema: parseJsonSafe<FormField[]>(event.formSchema, []),
+        landingPageConfig: parseJsonSafe<LandingPageConfig | null>(String(event.landingPageConfig), null),
+        formSchema: parseJsonSafe<FormField[]>(String(event.formSchema), []),
         organization: event.organization,
       },
       availability,
@@ -209,17 +238,7 @@ router.post(
   uploadParticipantFiles.any(),
   async (req: Request, res: Response) => {
     try {
-      const event = await prisma.event.findUnique({
-        where: { slug: String(req.params.slug) },
-        include: {
-          organization: { select: { id: true, name: true, isActive: true } },
-          ticketCategories: {
-            orderBy: { sortOrder: 'asc' },
-            include: { _count: { select: { registrations: true } } },
-          },
-          _count: { select: { registrations: true } },
-        },
-      });
+      const event = await loadEventBy('slug', String(req.params.slug));
 
       if (!event) {
         res.status(404).json({ error: 'Event not found.' });
@@ -300,33 +319,61 @@ router.post(
         attendee: validation.participantName,
       });
 
-      // Atomic seat capacity check inside SQLite transaction
-      const created = await prisma.$transaction(async (tx) => {
-        const totalRegs = await tx.registration.count({ where: { eventId: event.id } });
-        if (totalRegs >= event.maxCapacity) {
+      // Serialize registrations per event so concurrent requests cannot exceed either limit.
+      const created = await withTransaction(async (client) => {
+        const { rows: lockedEvents } = await client.query(
+          `SELECT e."id", e."maxCapacity", e."status", e."registrationStart",
+             e."registrationEnd", o."isActive"
+           FROM "Event" e JOIN "Organization" o ON o."id" = e."organizationId"
+           WHERE e."id" = $1 FOR UPDATE OF e`,
+          [event.id]
+        );
+        const currentEvent = lockedEvents[0];
+        if (!currentEvent || currentEvent.isActive !== true) {
+          throw new Error('EVENT_UNAVAILABLE');
+        }
+        const now = Date.now();
+        if (
+          currentEvent.status !== 'PUBLISHED' ||
+          now < new Date(String(currentEvent.registrationStart)).getTime() ||
+          now > new Date(String(currentEvent.registrationEnd)).getTime()
+        ) {
+          throw new Error('EVENT_UNAVAILABLE');
+        }
+        const { rows: totals } = await client.query(
+          `SELECT
+            (SELECT COUNT(*)::int FROM "Registration" WHERE "eventId" = $1) AS total,
+            (SELECT COUNT(*)::int FROM "Registration" WHERE "ticketCategoryId" = $2) AS category_total,
+            (SELECT "quantity" FROM "TicketCategory" WHERE "id" = $2 AND "eventId" = $1) AS category_quantity`,
+          [event.id, targetCategory.id]
+        );
+        const counts = totals[0];
+        if (!counts || Number(counts.total) >= Number(currentEvent.maxCapacity)) {
           throw new Error('EVENT_FULL');
         }
-
-        const catRegs = await tx.registration.count({
-          where: { ticketCategoryId: targetCategory.id },
-        });
-        if (catRegs >= targetCategory.quantity) {
+        if (counts.category_quantity === null || Number(counts.category_total) >= Number(counts.category_quantity)) {
           throw new Error('CATEGORY_FULL');
         }
-
-        return tx.registration.create({
-          data: {
+        const { rows } = await client.query(
+          `INSERT INTO "Registration" (
+            "id", "registrationCode", "eventId", "ticketCategoryId", "participantName",
+            "participantEmail", "participantPhone", "formData", "uploadedFiles", "qrPayload"
+          ) VALUES (
+            gen_random_uuid()::text, $1, $2, $3, $4, $5, $6, $7, $8, $9
+          ) RETURNING "id", "registrationCode"`,
+          [
             registrationCode,
-            eventId: event.id,
-            ticketCategoryId: targetCategory.id,
-            participantName: validation.participantName,
-            participantEmail: validation.participantEmail,
-            participantPhone: validation.participantPhone,
-            formData: JSON.stringify(validation.normalizedData),
-            uploadedFiles: JSON.stringify(uploadedFilesList),
+            event.id,
+            targetCategory.id,
+            validation.participantName,
+            validation.participantEmail,
+            validation.participantPhone,
+            JSON.stringify(validation.normalizedData),
+            JSON.stringify(uploadedFilesList),
             qrPayload,
-          },
-        });
+          ]
+        );
+        return rows[0] as { id: string; registrationCode: string };
       });
 
       const emailResult = await sendRegistrationConfirmationEmail({
@@ -344,29 +391,26 @@ router.post(
         qrPayload,
       });
 
-      const updatedRegistration = await prisma.registration.update({
-        where: { id: created.id },
-        data: {
-          emailStatus: emailResult.status,
-          emailPreviewUrl: emailResult.previewUrl || null,
-        },
-        include: {
-          ticketCategory: { select: { id: true, name: true, description: true } },
-          event: {
-            select: {
-              id: true,
-              slug: true,
-              name: true,
-              eventDate: true,
-              startTime: true,
-              endTime: true,
-              mode: true,
-              venue: true,
-              organization: { select: { name: true, logoUrl: true } },
-            },
-          },
-        },
-      });
+      await query(
+        `UPDATE "Registration" SET "emailStatus" = $1, "emailPreviewUrl" = $2 WHERE "id" = $3`,
+        [emailResult.status, emailResult.previewUrl || null, created.id]
+      );
+      const [updatedRegistration] = await query<Record<string, unknown>>(
+        `SELECT r.*,
+          json_build_object('id', t."id", 'name', t."name", 'description', t."description") AS "ticketCategory",
+          json_build_object(
+            'id', e."id", 'slug', e."slug", 'name', e."name", 'eventDate', e."eventDate",
+            'startTime', e."startTime", 'endTime', e."endTime", 'mode', e."mode", 'venue', e."venue",
+            'organization', json_build_object('name', o."name", 'logoUrl', o."logoUrl")
+          ) AS event
+         FROM "Registration" r
+         JOIN "TicketCategory" t ON t."id" = r."ticketCategoryId"
+         JOIN "Event" e ON e."id" = r."eventId"
+         JOIN "Organization" o ON o."id" = e."organizationId"
+         WHERE r."id" = $1`,
+        [created.id]
+      );
+      if (!updatedRegistration) throw new Error('Created registration could not be reloaded.');
 
       const qrDataUrl = await generateQrDataUrl(qrPayload);
 
@@ -379,6 +423,10 @@ router.post(
         },
       });
     } catch (err) {
+      if (err instanceof Error && err.message === 'EVENT_UNAVAILABLE') {
+        res.status(409).json({ error: 'Registrations are no longer available for this event.' });
+        return;
+      }
       if (err instanceof Error && err.message === 'EVENT_FULL') {
         res.status(409).json({ error: 'Sorry, all seats for this event have just filled up.' });
         return;
@@ -397,40 +445,36 @@ router.post(
 
 router.get('/registrations/:code', async (req: Request, res: Response) => {
   try {
-    const registration = await prisma.registration.findUnique({
-      where: { registrationCode: String(req.params.code) },
-      include: {
-        ticketCategory: { select: { id: true, name: true, description: true } },
-        event: {
-          select: {
-            id: true,
-            slug: true,
-            name: true,
-            eventDate: true,
-            startTime: true,
-            endTime: true,
-            mode: true,
-            venue: true,
-            bannerUrl: true,
-            organization: { select: { name: true, logoUrl: true } },
-          },
-        },
-      },
-    });
+    const [registration] = await query<Record<string, unknown>>(
+      `SELECT r.*,
+        json_build_object('id', t."id", 'name', t."name", 'description', t."description") AS "ticketCategory",
+        json_build_object(
+          'id', e."id", 'slug', e."slug", 'name', e."name", 'eventDate', e."eventDate",
+          'startTime', e."startTime", 'endTime', e."endTime", 'mode', e."mode", 'venue', e."venue",
+          'bannerUrl', e."bannerUrl",
+          'organization', json_build_object('name', o."name", 'logoUrl', o."logoUrl")
+        ) AS event
+       FROM "Registration" r
+       JOIN "TicketCategory" t ON t."id" = r."ticketCategoryId"
+       JOIN "Event" e ON e."id" = r."eventId"
+       JOIN "Organization" o ON o."id" = e."organizationId"
+       WHERE r."registrationCode" = $1`,
+      [String(req.params.code)]
+    );
 
     if (!registration) {
       res.status(404).json({ error: 'Registration ticket not found.' });
       return;
     }
 
-    const qrDataUrl = await generateQrDataUrl(registration.qrPayload);
+    const qrDataUrl = await generateQrDataUrl(String(registration.qrPayload));
 
     res.json({
       registration: {
         ...registration,
-        formData: parseJsonSafe<Record<string, unknown>>(registration.formData, {}),
+        formData: parseJsonSafe<Record<string, unknown>>(String(registration.formData), {}),
         uploadedFiles: parseJsonSafe<Array<{ fieldId: string; fieldLabel: string; originalName: string; url: string }>>(
-          registration.uploadedFiles,
+          String(registration.uploadedFiles),
           []
         ),
         qrDataUrl,
@@ -444,10 +488,10 @@ router.get('/registrations/:code', async (req: Request, res: Response) => {
 
 router.post('/events/:slug/report', async (req: Request, res: Response) => {
   try {
-    const event = await prisma.event.findUnique({
-      where: { slug: String(req.params.slug) },
-      select: { id: true },
-    });
+    const [event] = await query<{ id: string }>(
+      'SELECT "id" FROM "Event" WHERE "slug" = $1',
+      [String(req.params.slug)]
+    );
 
     if (!event) {
       res.status(404).json({ error: 'Event not found.' });
@@ -461,13 +505,11 @@ router.post('/events/:slug/report', async (req: Request, res: Response) => {
       return;
     }
 
-    const report = await prisma.eventReport.create({
-      data: {
-        eventId: event.id,
-        reason,
-        reporterEmail: reporterEmail || null,
-      },
-    });
+    const [report] = await query(
+      `INSERT INTO "EventReport" ("id", "eventId", "reason", "reporterEmail")
+       VALUES (gen_random_uuid()::text, $1, $2, $3) RETURNING *`,
+      [event.id, reason, reporterEmail || null]
+    );
 
     res.status(201).json({ report, message: 'Report submitted for administrator review.' });
   } catch (err) {

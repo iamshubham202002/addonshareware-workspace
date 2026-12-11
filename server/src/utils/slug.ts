@@ -1,4 +1,4 @@
-import { prisma } from '../config/prisma.js';
+import { query } from '../db/client.js';
 
 export function slugify(input: string): string {
   const base = input
@@ -21,10 +21,10 @@ export async function generateUniqueSlug(
   let counter = 2;
 
   while (true) {
-    const existing = await prisma.event.findUnique({
-      where: { slug: candidate },
-      select: { id: true },
-    });
+    const [existing] = await query<{ id: string }>(
+      'SELECT "id" FROM "Event" WHERE "slug" = $1',
+      [candidate]
+    );
 
     if (!existing || existing.id === excludeEventId) {
       return candidate;

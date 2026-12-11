@@ -19,8 +19,6 @@ build/
 *.db-journal
 *.sqlite
 *.sqlite-journal
-server/prisma/*.db
-server/prisma/*.db-journal
 
 # Uploaded files
 server/uploads/*

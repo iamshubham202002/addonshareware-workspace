@@ -1,6 +1,7 @@
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
-import { prisma } from './config/prisma.js';
+import { pool, query } from './db/client.js';
+import { ensureSchema } from './db/schema.js';
 import { env } from './config/env.js';
 import {
   createDefaultFormSchema,
@@ -10,34 +11,37 @@ import {
 
 async function main() {
   console.log('Seeding EventCraft database...');
+  await ensureSchema();
 
   const adminHash = await bcrypt.hash(env.adminPassword, 10);
-  await prisma.adminUser.upsert({
-    where: { email: env.adminEmail },
-    update: { passwordHash: adminHash, name: 'Platform Administrator' },
-    create: {
-      name: 'Platform Administrator',
-      email: env.adminEmail,
-      passwordHash: adminHash,
-    },
-  });
+  const adminEmail = env.adminEmail.trim().toLowerCase();
+  await query(
+    `INSERT INTO "AdminUser" ("id", "name", "email", "passwordHash")
+     VALUES (gen_random_uuid()::text, 'Platform Administrator', $1, $2)
+     ON CONFLICT ("email") DO UPDATE
+     SET "passwordHash" = EXCLUDED."passwordHash", "name" = EXCLUDED."name"`,
+    [adminEmail, adminHash]
+  );
 
   const orgHash = await bcrypt.hash('Password@123', 10);
-  const demoOrg = await prisma.organization.upsert({
-    where: { email: 'demo@techsphere.org' },
-    update: {},
-    create: {
-      name: 'TechSphere Community',
-      email: 'demo@techsphere.org',
-      phone: '+91 98765 43210',
-      passwordHash: orgHash,
-      description:
-        'A community-driven technology collective hosting annual developer conferences, workshops, and hackathons across India.',
-      isActive: true,
-    },
-  });
+  const [demoOrg] = await query<{ id: string }>(
+    `INSERT INTO "Organization" (
+       "id", "name", "email", "phone", "passwordHash", "description", "updatedAt"
+     )
+     VALUES (gen_random_uuid()::text, 'TechSphere Community', 'demo@techsphere.org',
+       '+91 98765 43210', $1,
+       'A community-driven technology collective hosting annual developer conferences, workshops, and hackathons across India.',
+       NOW())
+     ON CONFLICT ("email") DO UPDATE SET "email" = EXCLUDED."email"
+     RETURNING "id"`,
+    [orgHash]
+  );
+  if (!demoOrg) throw new Error('Demo organization upsert returned no row.');
 
-  const existingEvent = await prisma.event.findUnique({ where: { slug: 'techfest-2027' } });
+  const [existingEvent] = await query<{ id: string }>(
+    'SELECT "id" FROM "Event" WHERE "slug" = $1',
+    ['techfest-2027']
+  );
   if (!existingEvent) {
     const eventDate = new Date();
     eventDate.setDate(eventDate.getDate() + 30);
@@ -126,38 +130,44 @@ async function main() {
       },
     ];
 
-    const createdEvent = await prisma.event.create({
-      data: {
-        organizationId: demoOrg.id,
-        slug: 'techfest-2027',
-        name: 'TechFest 2027: Future of Full-Stack & AI',
-        description:
-          'Join 500+ developers, designers, and engineering leaders for a full day of technical talks, hands-on workshops, and networking.',
-        category: 'Conference',
+    const [createdEvent] = await query<{ id: string; slug: string }>(
+      `INSERT INTO "Event" (
+        "id", "organizationId", "slug", "name", "description", "category", "eventDate",
+        "startTime", "endTime", "mode", "venue", "organizerDetails", "contactEmail",
+        "contactPhone", "status", "maxCapacity", "registrationStart", "registrationEnd",
+        "landingPageConfig", "formSchema", "updatedAt"
+      ) VALUES (
+        gen_random_uuid()::text, $1, 'techfest-2027', $2, $3, 'Conference', $4,
+        '09:30', '17:30', 'HYBRID', $5, 'TechSphere Community', 'events@techsphere.org',
+        '+91 98765 43210', 'PUBLISHED', 250, $6, $7, $8, $9, NOW()
+      ) RETURNING "id", "slug"`,
+      [
+        demoOrg.id,
+        'TechFest 2027: Future of Full-Stack & AI',
+        'Join 500+ developers, designers, and engineering leaders for a full day of technical talks, hands-on workshops, and networking.',
         eventDate,
-        startTime: '09:30',
-        endTime: '17:30',
-        mode: 'HYBRID',
-        venue: 'Bengaluru International Convention Centre, Hall B',
-        organizerDetails: 'TechSphere Community',
-        contactEmail: 'events@techsphere.org',
-        contactPhone: '+91 98765 43210',
-        status: 'PUBLISHED',
-        maxCapacity: 250,
-        registrationStart: regStart,
-        registrationEnd: regEnd,
-        landingPageConfig: JSON.stringify(landingConfig),
-        formSchema: JSON.stringify(formSchema),
-        ticketCategories: {
-          create: [
-            { name: 'General', description: 'Standard full-day conference access', quantity: 150, sortOrder: 0 },
-            { name: 'Student Pass', description: 'For college students & freshers', quantity: 70, sortOrder: 1 },
-            { name: 'VIP', description: 'Front-row seating & speaker lounge', quantity: 30, sortOrder: 2 },
-          ],
-        },
-      },
-      include: { ticketCategories: true },
-    });
+        'Bengaluru International Convention Centre, Hall B',
+        regStart,
+        regEnd,
+        JSON.stringify(landingConfig),
+        JSON.stringify(formSchema),
+      ]
+    );
+    if (!createdEvent) throw new Error('Demo event insert returned no row.');
+    const ticketCategories = await Promise.all(
+      [
+        { name: 'General', description: 'Standard full-day conference access', quantity: 150, sortOrder: 0 },
+        { name: 'Student Pass', description: 'For college students & freshers', quantity: 70, sortOrder: 1 },
+        { name: 'VIP', description: 'Front-row seating & speaker lounge', quantity: 30, sortOrder: 2 },
+      ].map((ticket) =>
+        query<{ id: string; name: string }>(
+          `INSERT INTO "TicketCategory" (
+             "id", "eventId", "name", "description", "quantity", "sortOrder", "updatedAt"
+           ) VALUES (gen_random_uuid()::text, $1, $2, $3, $4, $5, NOW()) RETURNING "id", "name"`,
+          [createdEvent.id, ticket.name, ticket.description, ticket.quantity, ticket.sortOrder]
+        )
+      )
+    ).then((rows) => rows.map((row) => row[0]));
 
     const sampleParticipants = [
       { name: 'Aarav Mehta', email: 'aarav.mehta@example.com', phone: '+91 98111 22334', catIdx: 0, daysAgo: 4 },
@@ -168,20 +178,25 @@ async function main() {
     ];
 
     for (const sample of sampleParticipants) {
-      const cat = createdEvent.ticketCategories[sample.catIdx];
+      const cat = ticketCategories[sample.catIdx];
+      if (!cat) throw new Error(`Missing demo ticket category at index ${sample.catIdx}.`);
       const createdAt = new Date();
       createdAt.setDate(createdAt.getDate() - sample.daysAgo);
       const code = `REG-2026-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 
-      await prisma.registration.create({
-        data: {
-          registrationCode: code,
-          eventId: createdEvent.id,
-          ticketCategoryId: cat.id,
-          participantName: sample.name,
-          participantEmail: sample.email,
-          participantPhone: sample.phone,
-          formData: JSON.stringify({
+      await query(
+        `INSERT INTO "Registration" (
+          "id", "registrationCode", "eventId", "ticketCategoryId", "participantName",
+          "participantEmail", "participantPhone", "formData", "qrPayload", "emailStatus", "createdAt"
+        ) VALUES (gen_random_uuid()::text, $1, $2, $3, $4, $5, $6, $7, $8, 'PREVIEW', $9)`,
+        [
+          code,
+          createdEvent.id,
+          cat.id,
+          sample.name,
+          sample.email,
+          sample.phone,
+          JSON.stringify({
             full_name: sample.name,
             email: sample.email,
             phone: sample.phone,
@@ -190,30 +205,29 @@ async function main() {
             experience_level: 'Student / Fresher',
             dietary_or_topics: ['System Design', 'Live Coding'],
           }),
-          qrPayload: JSON.stringify({
+          JSON.stringify({
             code,
             eventId: createdEvent.id,
             eventSlug: createdEvent.slug,
             ticket: cat.name,
             attendee: sample.name,
           }),
-          emailStatus: 'PREVIEW',
           createdAt,
-        },
-      });
+        ]
+      );
     }
   }
 
   console.log('Seed completed successfully!');
   console.log(`Demo Org Login   -> demo@techsphere.org / Password@123`);
-  console.log(`Admin Login      -> ${env.adminEmail} / ${env.adminPassword}`);
+  console.log(`Admin account ready for ${adminEmail}; use ADMIN_PASSWORD from the environment.`);
 }
 
 main()
   .catch((err) => {
     console.error('Seed error:', err);
-    process.exit(1);
+    process.exitCode = 1;
   })
   .finally(async () => {
-    await prisma.$disconnect();
+    await pool.end();
   });

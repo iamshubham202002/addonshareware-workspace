@@ -1,6 +1,6 @@
 import { Router, Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
-import { prisma } from '../config/prisma.js';
+import { query, withTransaction } from '../db/client.js';
 import { requireAdmin, signToken } from '../middleware/auth.js';
 
 const router = Router();
@@ -22,7 +22,10 @@ router.post('/login', async (req: Request, res: Response) => {
       return;
     }
 
-    const admin = await prisma.adminUser.findUnique({ where: { email } });
+    const [admin] = await query<{ id: string; name: string; email: string; passwordHash: string }>(
+      'SELECT "id", "name", "email", "passwordHash" FROM "AdminUser" WHERE "email" = $1',
+      [email]
+    );
     if (!admin) {
       res.status(401).json({ error: 'Invalid admin credentials.' });
       return;
@@ -61,31 +64,28 @@ router.get('/me', requireAdmin, (req: Request, res: Response) => {
 
 router.get('/overview', requireAdmin, async (_req: Request, res: Response) => {
   try {
-    const [
-      totalOrganizations,
-      activeOrganizations,
-      totalEvents,
-      publishedEvents,
-      totalRegistrations,
-      openReports,
-    ] = await Promise.all([
-      prisma.organization.count(),
-      prisma.organization.count({ where: { isActive: true } }),
-      prisma.event.count(),
-      prisma.event.count({ where: { status: 'PUBLISHED' } }),
-      prisma.registration.count(),
-      prisma.eventReport.count({ where: { status: 'OPEN' } }),
-    ]);
+    const [stats] = await query<{
+      totalOrganizations: number;
+      activeOrganizations: number;
+      totalEvents: number;
+      publishedEvents: number;
+      totalRegistrations: number;
+      openReports: number;
+    }>(
+      `SELECT
+        (SELECT COUNT(*)::int FROM "Organization") AS "totalOrganizations",
+        (SELECT COUNT(*)::int FROM "Organization" WHERE "isActive") AS "activeOrganizations",
+        (SELECT COUNT(*)::int FROM "Event") AS "totalEvents",
+        (SELECT COUNT(*)::int FROM "Event" WHERE "status" = 'PUBLISHED') AS "publishedEvents",
+        (SELECT COUNT(*)::int FROM "Registration") AS "totalRegistrations",
+        (SELECT COUNT(*)::int FROM "EventReport" WHERE "status" = 'OPEN') AS "openReports"`
+    );
+    if (!stats) throw new Error('Overview query returned no result.');
 
     res.json({
-      stats: {
-        totalOrganizations,
-        activeOrganizations,
-        totalEvents,
-        publishedEvents,
-        totalRegistrations,
-        openReports,
-      },
+      stats: Object.fromEntries(
+        Object.entries(stats).map(([key, value]) => [key, Number(value)])
+      ),
     });
   } catch (err) {
     console.error('Admin overview error:', err);
@@ -95,22 +95,15 @@ router.get('/overview', requireAdmin, async (_req: Request, res: Response) => {
 
 router.get('/organizations', requireAdmin, async (_req: Request, res: Response) => {
   try {
-    const organizations = await prisma.organization.findMany({
-      orderBy: { createdAt: 'desc' },
-      select: {
-        id: true,
-        name: true,
-        email: true,
-        phone: true,
-        logoUrl: true,
-        description: true,
-        isActive: true,
-        createdAt: true,
-        _count: {
-          select: { events: true },
-        },
-      },
-    });
+    const organizations = await query(
+      `SELECT o."id", o."name", o."email", o."phone", o."logoUrl", o."description",
+        o."isActive", o."createdAt",
+        json_build_object('events', COUNT(e."id")::int) AS "_count"
+       FROM "Organization" o
+       LEFT JOIN "Event" e ON e."organizationId" = o."id"
+       GROUP BY o."id"
+       ORDER BY o."createdAt" DESC`
+    );
     res.json({ organizations });
   } catch (err) {
     console.error('Admin organizations error:', err);
@@ -121,16 +114,15 @@ router.get('/organizations', requireAdmin, async (_req: Request, res: Response) 
 router.patch('/organizations/:id/status', requireAdmin, async (req: Request, res: Response) => {
   try {
     const isActive = Boolean(req.body.isActive);
-    const updated = await prisma.organization.update({
-      where: { id: String(req.params.id) },
-      data: { isActive },
-      select: {
-        id: true,
-        name: true,
-        email: true,
-        isActive: true,
-      },
-    });
+    const [updated] = await query(
+      `UPDATE "Organization" SET "isActive" = $1, "updatedAt" = NOW()
+       WHERE "id" = $2 RETURNING "id", "name", "email", "isActive"`,
+      [isActive, String(req.params.id)]
+    );
+    if (!updated) {
+      res.status(404).json({ error: 'Organization not found.' });
+      return;
+    }
     res.json({ organization: updated });
   } catch (err) {
     console.error('Admin toggle org status error:', err);
@@ -140,26 +132,18 @@ router.patch('/organizations/:id/status', requireAdmin, async (req: Request, res
 
 router.get('/events', requireAdmin, async (_req: Request, res: Response) => {
   try {
-    const events = await prisma.event.findMany({
-      orderBy: { createdAt: 'desc' },
-      select: {
-        id: true,
-        slug: true,
-        name: true,
-        category: true,
-        eventDate: true,
-        status: true,
-        takenDownReason: true,
-        maxCapacity: true,
-        createdAt: true,
-        organization: {
-          select: { id: true, name: true, email: true, isActive: true },
-        },
-        _count: {
-          select: { registrations: true, reports: true },
-        },
-      },
-    });
+    const events = await query(
+      `SELECT e."id", e."slug", e."name", e."category", e."eventDate", e."status",
+        e."takenDownReason", e."maxCapacity", e."createdAt",
+        json_build_object('id', o."id", 'name', o."name", 'email', o."email", 'isActive', o."isActive")
+          AS "organization",
+        json_build_object(
+          'registrations', (SELECT COUNT(*)::int FROM "Registration" r WHERE r."eventId" = e."id"),
+          'reports', (SELECT COUNT(*)::int FROM "EventReport" er WHERE er."eventId" = e."id")
+        ) AS "_count"
+       FROM "Event" e JOIN "Organization" o ON o."id" = e."organizationId"
+       ORDER BY e."createdAt" DESC`
+    );
     res.json({ events });
   } catch (err) {
     console.error('Admin events error:', err);
@@ -172,21 +156,28 @@ router.patch('/events/:id/takedown', requireAdmin, async (req: Request, res: Res
     const takeDown = Boolean(req.body.takeDown);
     const reason = String(req.body.reason || '').trim();
 
-    const updated = await prisma.event.update({
-      where: { id: String(req.params.id) },
-      data: {
-        status: takeDown ? 'TAKEN_DOWN' : 'PUBLISHED',
-        takenDownReason: takeDown
-          ? reason || 'Taken down by platform administrator for policy violation.'
-          : null,
-      },
+    const updated = await withTransaction(async (client) => {
+      const { rows } = await client.query(
+        `UPDATE "Event" SET "status" = $1, "takenDownReason" = $2, "updatedAt" = NOW()
+         WHERE "id" = $3 RETURNING *`,
+        [
+          takeDown ? 'TAKEN_DOWN' : 'PUBLISHED',
+          takeDown ? reason || 'Taken down by platform administrator for policy violation.' : null,
+          String(req.params.id),
+        ]
+      );
+      if (takeDown && rows[0]) {
+        await client.query(
+          `UPDATE "EventReport" SET "status" = 'RESOLVED'
+           WHERE "eventId" = $1 AND "status" = 'OPEN'`,
+          [rows[0].id]
+        );
+      }
+      return rows[0];
     });
-
-    if (takeDown) {
-      await prisma.eventReport.updateMany({
-        where: { eventId: updated.id, status: 'OPEN' },
-        data: { status: 'RESOLVED' },
-      });
+    if (!updated) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
     }
 
     res.json({ event: updated });
@@ -198,20 +189,17 @@ router.patch('/events/:id/takedown', requireAdmin, async (req: Request, res: Res
 
 router.get('/reports', requireAdmin, async (_req: Request, res: Response) => {
   try {
-    const reports = await prisma.eventReport.findMany({
-      orderBy: { createdAt: 'desc' },
-      include: {
-        event: {
-          select: {
-            id: true,
-            name: true,
-            slug: true,
-            status: true,
-            organization: { select: { name: true } },
-          },
-        },
-      },
-    });
+    const reports = await query(
+      `SELECT r.*,
+        json_build_object(
+          'id', e."id", 'name', e."name", 'slug', e."slug", 'status', e."status",
+          'organization', json_build_object('name', o."name")
+        ) AS "event"
+       FROM "EventReport" r
+       JOIN "Event" e ON e."id" = r."eventId"
+       JOIN "Organization" o ON o."id" = e."organizationId"
+       ORDER BY r."createdAt" DESC`
+    );
     res.json({ reports });
   } catch (err) {
     console.error('Admin reports error:', err);
@@ -226,10 +214,14 @@ router.patch('/reports/:id', requireAdmin, async (req: Request, res: Response) =
       res.status(400).json({ error: 'Invalid report status.' });
       return;
     }
-    const updated = await prisma.eventReport.update({
-      where: { id: String(req.params.id) },
-      data: { status },
-    });
+    const [updated] = await query(
+      `UPDATE "EventReport" SET "status" = $1 WHERE "id" = $2 RETURNING *`,
+      [status, String(req.params.id)]
+    );
+    if (!updated) {
+      res.status(404).json({ error: 'Report not found.' });
+      return;
+    }
     res.json({ report: updated });
   } catch (err) {
     console.error('Admin update report error:', err);

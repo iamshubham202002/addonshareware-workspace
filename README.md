@@ -10,14 +10,15 @@ Built for the **Addon Shareware Private Limited** hiring assignment.
 
 | Layer | Choice | Why |
 |---|---|---|
-| **Frontend** | React 19 + TypeScript + Vite + Tailwind CSS v4 | Fast HMR, strict component typing, clean responsive utilities, and zero-bloat SPA routing via `react-router-dom`. |
-| **Drag & Drop** | `@dnd-kit/core` + `@dnd-kit/sortable` | Accessible, lightweight drag-and-drop section reordering alongside keyboard/click up-down controls. |
-| **QR Codes** | `qrcode` (server) & `qrcode.react` (client) | Generates verifiable entry QR passes on confirmation emails, confirmation screen, and downloadable PNG cards. |
-| **Backend** | Node.js + Express + TypeScript + Zod | Explicit REST endpoints, clean middleware pipeline for JWT auth & Multer uploads, and shared server-side validation. |
-| **Database & ORM** | Prisma ORM + PostgreSQL | A relational database fits the organization, event, ticket, and registration relationships. Prisma transactions keep registration capacity checks atomic; PostgreSQL can be hosted separately from the API service. |
-| **Email** | Nodemailer | Supports real SMTP (`Gmail`, `Resend`, `SendGrid`, `Mailtrap`) via `.env`, and automatically falls back to an Ethereal sandbox / console preview when SMTP credentials are omitted. |
-| **File Storage** | Local Disk (`server/uploads/` via Multer) | Zero external cloud account setup required; serves uploaded logos, banners, speaker photos, and participant documents via `/uploads/*`. |
-| **Testing** | Vitest + Supertest | Tests authentication, server-side tenant isolation, dynamic form validation, seat capacity enforcement, CSV export, and admin moderation. |
+| **Frontend** | React 19, TypeScript 5.8, Vite 6, Tailwind CSS 4, React Router 7 | Single-page application with typed components, responsive styling, and client-side routing. |
+| **Backend** | Node.js 20+, Express 4, TypeScript 5.8, Zod | REST API with JWT authentication, request validation, and Multer file uploads. |
+| **Database** | Neon PostgreSQL with `@neondatabase/serverless` | Parameterized SQL over Neon’s serverless driver; PostgreSQL transactions protect registration capacity checks. No Prisma ORM is used. |
+| **Hosting** | Vercel (frontend), Render (backend), Neon (database) | Vercel serves the client and rewrites `/api/*` and `/uploads/*` requests to the Render API. Render connects to Neon through `DATABASE_URL`. |
+| **Drag & Drop** | `@dnd-kit/core` + `@dnd-kit/sortable` | Accessible landing-page section reordering, with keyboard and button controls as alternatives. |
+| **QR Codes** | `qrcode` (server) + `qrcode.react` (client) | Generates registration QR passes for confirmation pages and downloadable tickets. |
+| **Email** | Nodemailer | Supports SMTP providers configured through environment variables and an Ethereal preview when SMTP is not configured. |
+| **File Storage** | Local disk via Multer | Stores uploads under the configured upload directory and serves them through `/uploads/*`. Render’s local filesystem is ephemeral. |
+| **Testing** | Vitest + Supertest | Vitest runs client and server tests; Supertest exercises backend API behavior. Backend integration tests require a separate `TEST_DATABASE_URL`. |
 
 ---
 
@@ -124,11 +125,11 @@ erDiagram
 - PostgreSQL, either locally or through a hosted provider
 
 ### 1. Configure Environment Variables
-Copy `.env.example` to `server/.env` and set `DATABASE_URL` to your PostgreSQL connection string:
+Copy `.env.example` to `server/.env` and set `DATABASE_URL` to your Neon PostgreSQL connection string:
 ```bash
 cp .env.example server/.env
 ```
-For a free deployment, use a hosted PostgreSQL provider and set the same connection string as the Render `DATABASE_URL` environment variable. The database is independent of Render's local filesystem, so it does not require a Render disk.
+For deployment, set `DATABASE_URL` in Render to the connection string from Neon. The database is independent of Render's local filesystem, so it does not require a Render disk.
 > Leave `SMTP_HOST` empty to use the built-in Ethereal sandbox preview, or fill in your Gmail/Mailtrap/Resend SMTP credentials.
 
 ### 2. Install Dependencies
@@ -136,11 +137,14 @@ For a free deployment, use a hosted PostgreSQL provider and set the same connect
 npm run install:all
 ```
 
-### 3. Push Database Schema & Seed Demo Data
+### 3. Initialize Database Schema & Seed Demo Data
 ```bash
-npm run db:push
+npm run db:init
 npm run db:seed
 ```
+The API also checks and creates any missing tables at startup. The seed command creates the platform admin using `ADMIN_EMAIL` and `ADMIN_PASSWORD`, plus the demo organization and event.
+
+For Render, use `npm install --include=dev && npm run build` as the build command and `npm run seed && npm start` as the start command. Set `DATABASE_URL`, `JWT_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, and `CLIENT_URL` in Render's environment. Do not use the example admin password in production.
 
 ### 4. Run Development Servers
 ```bash
@@ -151,6 +155,7 @@ npm run dev
 - **Sample Live Event**: http://localhost:5173/event/techfest-2027
 
 ### 5. Run Automated Tests & Production Build
+Set `TEST_DATABASE_URL` to a separate, disposable PostgreSQL database before running tests. Tests modify and delete test records; never point this variable at the production database.
 ```bash
 npm test
 npm run build
@@ -168,7 +173,7 @@ npm run build
 ### Platform Admin Account (Bonus Module 10)
 - **Login URL**: http://localhost:5173/admin/login
 - **Email**: `admin@eventcraft.local`
-- **Password**: `Admin@12345`
+- **Password**: the value of `ADMIN_PASSWORD` in `server/.env`
 
 ---
 

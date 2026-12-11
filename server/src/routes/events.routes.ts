@@ -1,5 +1,5 @@
 import { Router, Request, Response } from 'express';
-import { prisma } from '../config/prisma.js';
+import { query, withTransaction } from '../db/client.js';
 import { requireOrg } from '../middleware/auth.js';
 import { uploadImage } from '../middleware/upload.js';
 import {
@@ -14,17 +14,53 @@ import { eventInputSchema, ticketCategoryInputSchema } from '../utils/validation
 const router = Router();
 router.use(requireOrg);
 
+type TicketRecord = {
+  id: string;
+  name: string;
+  description: string | null;
+  quantity: number;
+  sortOrder: number;
+  _count: { registrations: number };
+};
+
+type EventRecord = Record<string, unknown> & {
+  id: string;
+  organizationId: string;
+  slug: string;
+  galleryImages: string;
+  landingPageConfig: string;
+  formSchema: string;
+  maxCapacity: number;
+  status: string;
+  eventDate: Date;
+  _count: { registrations: number };
+  ticketCategories: TicketRecord[];
+};
+
 async function getOwnedEvent(eventId: string, orgId: string) {
-  const event = await prisma.event.findUnique({
-    where: { id: eventId },
-    include: {
-      ticketCategories: {
-        orderBy: { sortOrder: 'asc' },
-        include: { _count: { select: { registrations: true } } },
-      },
-      _count: { select: { registrations: true } },
-    },
-  });
+  const [eventRow] = await query<Record<string, unknown>>(
+    `SELECT e.*,
+       (SELECT COUNT(*)::int FROM "Registration" r WHERE r."eventId" = e."id") AS registration_count
+     FROM "Event" e WHERE e."id" = $1`,
+    [eventId]
+  );
+  const event = eventRow
+    ? ({
+        ...eventRow,
+        _count: { registrations: Number(eventRow.registration_count) },
+        ticketCategories: await query<Record<string, unknown>>(
+          `SELECT t.*,
+             (SELECT COUNT(*)::int FROM "Registration" r WHERE r."ticketCategoryId" = t."id") AS registration_count
+           FROM "TicketCategory" t WHERE t."eventId" = $1 ORDER BY t."sortOrder" ASC`,
+          [eventId]
+        ).then((rows) =>
+          rows.map((row) => ({
+            ...row,
+            _count: { registrations: Number(row.registration_count) },
+          })) as TicketRecord[]
+        ),
+      } as EventRecord)
+    : null;
 
   if (!event) {
     return { errorStatus: 404 as const, error: 'Event not found.', event: null };
@@ -39,6 +75,31 @@ async function getOwnedEvent(eventId: string, orgId: string) {
   return { errorStatus: null, error: null, event };
 }
 
+async function updateEventFields(
+  eventId: string,
+  fields: Record<string, unknown>
+): Promise<void> {
+  const allowedColumns = new Set([
+    'slug', 'name', 'description', 'category', 'eventDate', 'startTime', 'endTime',
+    'mode', 'venue', 'organizerDetails', 'contactEmail', 'contactPhone', 'bannerUrl',
+    'logoUrl', 'galleryImages', 'promoVideoUrl', 'maxCapacity', 'registrationStart',
+    'registrationEnd', 'landingPageConfig', 'formSchema', 'status', 'takenDownReason',
+  ]);
+  const entries = Object.entries(fields);
+  if (entries.some(([column]) => !allowedColumns.has(column))) {
+    throw new Error('Unsupported event update field.');
+  }
+  const values = entries.map(([, value]) => value);
+  const assignments = entries.map(([column], index) => `"${column}" = $${index + 1}`);
+  assignments.push('"updatedAt" = NOW()');
+  values.push(eventId);
+  const [updated] = await query<{ id: string }>(
+    `UPDATE "Event" SET ${assignments.join(', ')} WHERE "id" = $${values.length} RETURNING "id"`,
+    values
+  );
+  if (!updated) throw new Error('Event not found during update.');
+}
+
 function parseJsonSafe<T>(value: string, fallback: T): T {
   try {
     return JSON.parse(value) as T;
@@ -47,7 +108,7 @@ function parseJsonSafe<T>(value: string, fallback: T): T {
   }
 }
 
-function serializeEvent(event: NonNullable<Awaited<ReturnType<typeof getOwnedEvent>>['event']>) {
+function serializeEvent(event: EventRecord) {
   return {
     ...event,
     galleryImages: parseJsonSafe<string[]>(event.galleryImages, []),
@@ -71,18 +132,30 @@ function escapeCsvCell(value: unknown): string {
 
 router.get('/', async (req: Request, res: Response) => {
   try {
-    const events = await prisma.event.findMany({
-      where: { organizationId: req.org!.id },
-      orderBy: { createdAt: 'desc' },
-      include: {
-        ticketCategories: {
-          orderBy: { sortOrder: 'asc' },
-          include: { _count: { select: { registrations: true } } },
-        },
-        _count: { select: { registrations: true } },
-      },
+    const eventRows = await query<Record<string, unknown>>(
+      `SELECT e.*,
+        (SELECT COUNT(*)::int FROM "Registration" r WHERE r."eventId" = e."id") AS registration_count,
+        COALESCE((
+          SELECT json_agg(json_build_object(
+            'id', t."id", 'eventId', t."eventId", 'name', t."name",
+            'description', t."description", 'quantity', t."quantity", 'sortOrder', t."sortOrder",
+            '_count', json_build_object('registrations',
+              (SELECT COUNT(*)::int FROM "Registration" tr WHERE tr."ticketCategoryId" = t."id"))
+          ) ORDER BY t."sortOrder")
+          FROM "TicketCategory" t WHERE t."eventId" = e."id"
+        ), '[]'::json) AS ticket_categories
+       FROM "Event" e WHERE e."organizationId" = $1 ORDER BY e."createdAt" DESC`,
+      [req.org!.id]
+    );
+    res.json({
+      events: eventRows.map((row) =>
+        serializeEvent({
+          ...row,
+          _count: { registrations: Number(row.registration_count) },
+          ticketCategories: row.ticket_categories as TicketRecord[],
+        } as EventRecord)
+      ),
     });
-    res.json({ events: events.map(serializeEvent) });
   } catch (err) {
     console.error('List events error:', err);
     res.status(500).json({ error: 'Failed to load events.' });
@@ -137,51 +210,39 @@ router.post(
       });
       const formSchema = createDefaultFormSchema();
 
-      const created = await prisma.event.create({
-        data: {
-          organizationId: req.org!.id,
-          slug,
-          name: data.name,
-          description: data.description,
-          category: data.category,
-          eventDate,
-          startTime: data.startTime,
-          endTime: data.endTime,
-          mode: data.mode,
-          venue: data.venue,
-          organizerDetails: data.organizerDetails,
-          contactEmail: data.contactEmail,
-          contactPhone: data.contactPhone,
-          bannerUrl,
-          logoUrl,
-          galleryImages: JSON.stringify(uploadedGallery),
-          promoVideoUrl: data.promoVideoUrl || null,
-          maxCapacity: data.maxCapacity,
-          registrationStart: regStart,
-          registrationEnd: regEnd,
-          landingPageConfig: JSON.stringify(landingConfig),
-          formSchema: JSON.stringify(formSchema),
-          ticketCategories: {
-            create: [
-              {
-                name: 'General Admission',
-                description: 'Standard free entry pass',
-                quantity: data.maxCapacity,
-                sortOrder: 0,
-              },
-            ],
-          },
-        },
-        include: {
-          ticketCategories: {
-            orderBy: { sortOrder: 'asc' },
-            include: { _count: { select: { registrations: true } } },
-          },
-          _count: { select: { registrations: true } },
-        },
+      const created = await withTransaction(async (client) => {
+        const { rows } = await client.query(
+          `INSERT INTO "Event" (
+            "id", "organizationId", "slug", "name", "description", "category", "eventDate",
+            "startTime", "endTime", "mode", "venue", "organizerDetails", "contactEmail",
+            "contactPhone", "bannerUrl", "logoUrl", "galleryImages", "promoVideoUrl",
+            "maxCapacity", "registrationStart", "registrationEnd", "landingPageConfig", "formSchema",
+            "updatedAt"
+          ) VALUES (
+            gen_random_uuid()::text, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+            $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, NOW()
+          ) RETURNING "id"`,
+          [
+            req.org!.id, slug, data.name, data.description, data.category, eventDate,
+            data.startTime, data.endTime, data.mode, data.venue, data.organizerDetails,
+            data.contactEmail, data.contactPhone, bannerUrl, logoUrl, JSON.stringify(uploadedGallery),
+            data.promoVideoUrl || null, data.maxCapacity, regStart, regEnd,
+            JSON.stringify(landingConfig), JSON.stringify(formSchema),
+          ]
+        );
+        const id = rows[0]?.id;
+        if (typeof id !== 'string') throw new Error('Event insert returned no id.');
+        await client.query(
+          `INSERT INTO "TicketCategory" (
+            "id", "eventId", "name", "description", "quantity", "sortOrder", "updatedAt"
+           ) VALUES (gen_random_uuid()::text, $1, 'General Admission', 'Standard free entry pass', $2, 0, NOW())`,
+          [id, data.maxCapacity]
+        );
+        return id;
       });
-
-      res.status(201).json({ event: serializeEvent(created) });
+      const refreshed = await getOwnedEvent(created, req.org!.id);
+      if (!refreshed.event) throw new Error('Created event could not be reloaded.');
+      res.status(201).json({ event: serializeEvent(refreshed.event) });
     } catch (err) {
       console.error('Create event error:', err);
       res.status(500).json({ error: 'Failed to create event.' });
@@ -263,9 +324,7 @@ router.put(
           ? await generateUniqueSlug(data.slug, event.id)
           : event.slug;
 
-      const updated = await prisma.event.update({
-        where: { id: event.id },
-        data: {
+      await updateEventFields(event.id, {
           slug,
           name: data.name,
           description: data.description,
@@ -285,16 +344,9 @@ router.put(
           maxCapacity: data.maxCapacity,
           registrationStart: regStart,
           registrationEnd: regEnd,
-        },
-        include: {
-          ticketCategories: {
-            orderBy: { sortOrder: 'asc' },
-            include: { _count: { select: { registrations: true } } },
-          },
-          _count: { select: { registrations: true } },
-        },
       });
-
+      const { event: updated } = await getOwnedEvent(event.id, req.org!.id);
+      if (!updated) throw new Error('Updated event could not be reloaded.');
       res.json({ event: serializeEvent(updated) });
     } catch (err) {
       console.error('Update event error:', err);
@@ -317,20 +369,9 @@ router.put('/:id/landing-page', async (req: Request, res: Response) => {
       return;
     }
 
-    const updated = await prisma.event.update({
-      where: { id: event.id },
-      data: {
-        landingPageConfig: JSON.stringify(config),
-      },
-      include: {
-        ticketCategories: {
-          orderBy: { sortOrder: 'asc' },
-          include: { _count: { select: { registrations: true } } },
-        },
-        _count: { select: { registrations: true } },
-      },
-    });
-
+    await updateEventFields(event.id, { landingPageConfig: JSON.stringify(config) });
+    const { event: updated } = await getOwnedEvent(event.id, req.org!.id);
+    if (!updated) throw new Error('Updated event could not be reloaded.');
     res.json({ event: serializeEvent(updated) });
   } catch (err) {
     console.error('Update landing page error:', err);
@@ -358,20 +399,9 @@ router.put('/:id/form-schema', async (req: Request, res: Response) => {
       return;
     }
 
-    const updated = await prisma.event.update({
-      where: { id: event.id },
-      data: {
-        formSchema: JSON.stringify(formSchema),
-      },
-      include: {
-        ticketCategories: {
-          orderBy: { sortOrder: 'asc' },
-          include: { _count: { select: { registrations: true } } },
-        },
-        _count: { select: { registrations: true } },
-      },
-    });
-
+    await updateEventFields(event.id, { formSchema: JSON.stringify(formSchema) });
+    const { event: updated } = await getOwnedEvent(event.id, req.org!.id);
+    if (!updated) throw new Error('Updated event could not be reloaded.');
     res.json({ event: serializeEvent(updated) });
   } catch (err) {
     console.error('Update form schema error:', err);
@@ -448,39 +478,32 @@ router.put('/:id/tickets', async (req: Request, res: Response) => {
       }
     }
 
-    await prisma.$transaction(async (tx) => {
-      await tx.event.update({
-        where: { id: event.id },
-        data: { maxCapacity },
-      });
+    await withTransaction(async (client) => {
+      await client.query(
+        'UPDATE "Event" SET "maxCapacity" = $1, "updatedAt" = NOW() WHERE "id" = $2',
+        [maxCapacity, event.id]
+      );
 
       for (const existing of event.ticketCategories) {
         if (!incomingIds.has(existing.id)) {
-          await tx.ticketCategory.delete({ where: { id: existing.id } });
+          await client.query('DELETE FROM "TicketCategory" WHERE "id" = $1', [existing.id]);
         }
       }
 
       for (const cat of validatedCategories) {
         if (cat.id && existingById.has(cat.id)) {
-          await tx.ticketCategory.update({
-            where: { id: cat.id },
-            data: {
-              name: cat.name,
-              description: cat.description || '',
-              quantity: cat.quantity,
-              sortOrder: cat.sortOrder,
-            },
-          });
+          await client.query(
+            `UPDATE "TicketCategory" SET "name" = $1, "description" = $2, "quantity" = $3,
+             "sortOrder" = $4, "updatedAt" = NOW() WHERE "id" = $5 AND "eventId" = $6`,
+            [cat.name, cat.description || '', cat.quantity, cat.sortOrder, cat.id, event.id]
+          );
         } else {
-          await tx.ticketCategory.create({
-            data: {
-              eventId: event.id,
-              name: cat.name,
-              description: cat.description || '',
-              quantity: cat.quantity,
-              sortOrder: cat.sortOrder,
-            },
-          });
+          await client.query(
+            `INSERT INTO "TicketCategory" (
+              "id", "eventId", "name", "description", "quantity", "sortOrder", "updatedAt"
+             ) VALUES (gen_random_uuid()::text, $1, $2, $3, $4, $5, NOW())`,
+            [event.id, cat.name, cat.description || '', cat.quantity, cat.sortOrder]
+          );
         }
       }
     });
@@ -515,18 +538,9 @@ router.patch('/:id/status', async (req: Request, res: Response) => {
       return;
     }
 
-    const updated = await prisma.event.update({
-      where: { id: event.id },
-      data: { status: nextStatus },
-      include: {
-        ticketCategories: {
-          orderBy: { sortOrder: 'asc' },
-          include: { _count: { select: { registrations: true } } },
-        },
-        _count: { select: { registrations: true } },
-      },
-    });
-
+    await updateEventFields(event.id, { status: nextStatus });
+    const { event: updated } = await getOwnedEvent(event.id, req.org!.id);
+    if (!updated) throw new Error('Updated event could not be reloaded.');
     res.json({ event: serializeEvent(updated) });
   } catch (err) {
     console.error('Update status error:', err);
@@ -542,7 +556,7 @@ router.delete('/:id', async (req: Request, res: Response) => {
       return;
     }
 
-    await prisma.event.delete({ where: { id: event.id } });
+    await query('DELETE FROM "Event" WHERE "id" = $1', [event.id]);
     res.json({ message: 'Event deleted successfully.' });
   } catch (err) {
     console.error('Delete event error:', err);
@@ -558,11 +572,11 @@ router.get('/:id/dashboard', async (req: Request, res: Response) => {
       return;
     }
 
-    const registrations = await prisma.registration.findMany({
-      where: { eventId: event.id },
-      select: { id: true, ticketCategoryId: true, createdAt: true },
-      orderBy: { createdAt: 'asc' },
-    });
+    const registrations = await query<{ id: string; ticketCategoryId: string; createdAt: Date }>(
+      `SELECT "id", "ticketCategoryId", "createdAt" FROM "Registration"
+       WHERE "eventId" = $1 ORDER BY "createdAt" ASC`,
+      [event.id]
+    );
 
     const totalRegistrations = registrations.length;
     const seatsRemaining = Math.max(0, event.maxCapacity - totalRegistrations);
@@ -618,40 +632,40 @@ router.get('/:id/registrations', async (req: Request, res: Response) => {
     const dateFrom = String(req.query.dateFrom || '').trim();
     const dateTo = String(req.query.dateTo || '').trim();
 
-    const where: Record<string, unknown> = { eventId: event.id };
+    const clauses = ['r."eventId" = $1'];
+    const values: unknown[] = [event.id];
     if (ticketCategoryId) {
-      where.ticketCategoryId = ticketCategoryId;
+      values.push(ticketCategoryId);
+      clauses.push(`r."ticketCategoryId" = $${values.length}`);
     }
-    if (dateFrom || dateTo) {
-      const createdAt: Record<string, Date> = {};
-      if (dateFrom) createdAt.gte = new Date(`${dateFrom}T00:00:00.000Z`);
-      if (dateTo) createdAt.lte = new Date(`${dateTo}T23:59:59.999Z`);
-      where.createdAt = createdAt;
+    if (dateFrom) {
+      values.push(new Date(`${dateFrom}T00:00:00.000Z`));
+      clauses.push(`r."createdAt" >= $${values.length}`);
+    }
+    if (dateTo) {
+      values.push(new Date(`${dateTo}T23:59:59.999Z`));
+      clauses.push(`r."createdAt" <= $${values.length}`);
+    }
+    if (search) {
+      values.push(`%${search}%`);
+      clauses.push(
+        `(r."participantName" ILIKE $${values.length} OR r."participantEmail" ILIKE $${values.length}
+          OR r."participantPhone" ILIKE $${values.length} OR r."registrationCode" ILIKE $${values.length})`
+      );
     }
 
-    const rows = await prisma.registration.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-      include: {
-        ticketCategory: { select: { id: true, name: true } },
-      },
-    });
+    const rows = await query<Record<string, unknown>>(
+      `SELECT r.*, json_build_object('id', t."id", 'name', t."name") AS "ticketCategory"
+       FROM "Registration" r JOIN "TicketCategory" t ON t."id" = r."ticketCategoryId"
+       WHERE ${clauses.join(' AND ')} ORDER BY r."createdAt" DESC`,
+      values
+    );
 
-    const filtered = search
-      ? rows.filter(
-          (r) =>
-            r.participantName.toLowerCase().includes(search) ||
-            r.participantEmail.toLowerCase().includes(search) ||
-            r.participantPhone.toLowerCase().includes(search) ||
-            r.registrationCode.toLowerCase().includes(search)
-        )
-      : rows;
-
-    const registrations = filtered.map((r) => ({
+    const registrations = rows.map((r) => ({
       ...r,
-      formData: parseJsonSafe<Record<string, unknown>>(r.formData, {}),
+      formData: parseJsonSafe<Record<string, unknown>>(String(r.formData), {}),
       uploadedFiles: parseJsonSafe<Array<{ fieldId: string; fieldLabel: string; originalName: string; url: string }>>(
-        r.uploadedFiles,
+        String(r.uploadedFiles),
         []
       ),
     }));
@@ -672,11 +686,12 @@ router.get('/:id/registrations/export', async (req: Request, res: Response) => {
     }
 
     const formSchema = parseJsonSafe<FormField[]>(event.formSchema, []);
-    const rows = await prisma.registration.findMany({
-      where: { eventId: event.id },
-      orderBy: { createdAt: 'desc' },
-      include: { ticketCategory: { select: { name: true } } },
-    });
+    const rows = await query<Record<string, unknown>>(
+      `SELECT r.*, t."name" AS ticket_category_name
+       FROM "Registration" r JOIN "TicketCategory" t ON t."id" = r."ticketCategoryId"
+       WHERE r."eventId" = $1 ORDER BY r."createdAt" DESC`,
+      [event.id]
+    );
 
     const baseHeaders = [
       'Registration ID',
@@ -692,14 +707,14 @@ router.get('/:id/registrations/export', async (req: Request, res: Response) => {
     const lines = [allHeaders.map(escapeCsvCell).join(',')];
 
     for (const row of rows) {
-      const answers = parseJsonSafe<Record<string, unknown>>(row.formData, {});
+      const answers = parseJsonSafe<Record<string, unknown>>(String(row.formData), {});
       const baseValues = [
         row.registrationCode,
-        row.ticketCategory.name,
+        row.ticket_category_name,
         row.participantName,
         row.participantEmail,
         row.participantPhone,
-        row.createdAt.toISOString(),
+        new Date(String(row.createdAt)).toISOString(),
       ];
       const dynamicValues = formSchema.map((f) => answers[f.id] ?? '');
       lines.push([...baseValues, ...dynamicValues].map(escapeCsvCell).join(','));

@@ -2,7 +2,8 @@ import { beforeAll, afterAll, describe, expect, it } from 'vitest';
 import request from 'supertest';
 import bcrypt from 'bcryptjs';
 import { createApp } from '../src/app.js';
-import { prisma } from '../src/config/prisma.js';
+import { pool, query } from '../src/db/client.js';
+import { ensureSchema } from '../src/db/schema.js';
 import { env } from '../src/config/env.js';
 
 const app = createApp();
@@ -20,23 +21,21 @@ describe('EventCraft API End-to-End & Security Tests', () => {
   let adminToken = '';
 
   beforeAll(async () => {
+    await ensureSchema();
     const adminHash = await bcrypt.hash(env.adminPassword, 10);
-    await prisma.adminUser.upsert({
-      where: { email: env.adminEmail },
-      update: {},
-      create: {
-        name: 'Test Admin',
-        email: env.adminEmail,
-        passwordHash: adminHash,
-      },
-    });
+    await query(
+      `INSERT INTO "AdminUser" ("id", "name", "email", "passwordHash")
+       VALUES (gen_random_uuid()::text, 'Test Admin', $1, $2)
+       ON CONFLICT ("email") DO NOTHING`,
+      [env.adminEmail, adminHash]
+    );
   });
 
   afterAll(async () => {
-    await prisma.organization.deleteMany({
-      where: { email: { in: [orgAEmail, orgBEmail] } },
-    });
-    await prisma.$disconnect();
+    await query('DELETE FROM "Organization" WHERE "email" = ANY($1::text[])', [
+      [orgAEmail, orgBEmail],
+    ]);
+    await pool.end();
   });
 
   it('registers two organizations with hashed passwords', async () => {
@@ -53,7 +52,10 @@ describe('EventCraft API End-to-End & Security Tests', () => {
     orgAToken = resA.body.token;
     orgAId = resA.body.organization.id;
 
-    const dbOrg = await prisma.organization.findUnique({ where: { id: orgAId } });
+    const [dbOrg] = await query<{ passwordHash: string }>(
+      'SELECT "passwordHash" FROM "Organization" WHERE "id" = $1',
+      [orgAId]
+    );
     expect(dbOrg?.passwordHash).not.toBe('Password123!');
     expect(dbOrg?.passwordHash.startsWith('$2')).toBe(true);
 

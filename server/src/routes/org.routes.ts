@@ -1,5 +1,5 @@
 import { Router, Request, Response } from 'express';
-import { prisma } from '../config/prisma.js';
+import { query } from '../db/client.js';
 import { requireOrg } from '../middleware/auth.js';
 import { uploadImage } from '../middleware/upload.js';
 
@@ -7,52 +7,63 @@ const router = Router();
 
 router.use(requireOrg);
 
+type DashboardEvent = Record<string, unknown> & {
+  status: string;
+  eventDate: Date | string;
+  ticket_categories: unknown;
+  registration_count: number;
+};
+
 router.get('/dashboard', async (req: Request, res: Response) => {
   try {
     const orgId = req.org!.id;
     const now = new Date();
 
-    const events = await prisma.event.findMany({
-      where: { organizationId: orgId },
-      orderBy: { eventDate: 'asc' },
-      include: {
-        ticketCategories: {
-          select: { id: true, name: true, quantity: true },
-        },
-        _count: {
-          select: { registrations: true },
-        },
-      },
-    });
-
-    const totalEvents = events.length;
-    const totalActiveEvents = events.filter((e) => e.status === 'PUBLISHED').length;
-    const totalRegistrations = events.reduce((sum, e) => sum + e._count.registrations, 0);
-
-    const upcomingEvents = events.filter(
-      (e) => new Date(e.eventDate) >= new Date(now.toDateString()) && e.status !== 'CANCELLED'
+    const events = await query<DashboardEvent>(
+      `SELECT e.*,
+        (SELECT COUNT(*)::int FROM "Registration" r WHERE r."eventId" = e."id") AS registration_count,
+        COALESCE(
+          (SELECT json_agg(json_build_object('id', t."id", 'name', t."name", 'quantity', t."quantity"))
+           FROM "TicketCategory" t WHERE t."eventId" = e."id"),
+          '[]'::json
+        ) AS ticket_categories
+       FROM "Event" e
+       WHERE e."organizationId" = $1
+       ORDER BY e."eventDate" ASC`,
+      [orgId]
     );
-    const pastEvents = events
-      .filter((e) => new Date(e.eventDate) < new Date(now.toDateString()) || e.status === 'CANCELLED')
+    const mappedEvents = events.map((event) => ({
+      ...event,
+      ticketCategories: event.ticket_categories,
+      _count: { registrations: event.registration_count },
+    }));
+
+    const totalEvents = mappedEvents.length;
+    const totalActiveEvents = mappedEvents.filter((e) => e.status === 'PUBLISHED').length;
+    const totalRegistrations = mappedEvents.reduce(
+      (sum, e) => sum + Number(e._count.registrations),
+      0
+    );
+
+    const upcomingEvents = mappedEvents.filter(
+      (e) => new Date(String(e.eventDate)) >= new Date(now.toDateString()) && e.status !== 'CANCELLED'
+    );
+    const pastEvents = mappedEvents
+      .filter((e) => new Date(String(e.eventDate)) < new Date(now.toDateString()) || e.status === 'CANCELLED')
       .reverse();
 
-    const recentRegistrations = await prisma.registration.findMany({
-      where: {
-        event: {
-          organizationId: orgId,
-        },
-      },
-      orderBy: { createdAt: 'desc' },
-      take: 10,
-      include: {
-        event: {
-          select: { id: true, name: true, slug: true },
-        },
-        ticketCategory: {
-          select: { id: true, name: true },
-        },
-      },
-    });
+    const recentRegistrations = await query<Record<string, unknown>>(
+      `SELECT r.*,
+        json_build_object('id', e."id", 'name', e."name", 'slug', e."slug") AS event,
+        json_build_object('id', t."id", 'name', t."name") AS "ticketCategory"
+       FROM "Registration" r
+       JOIN "Event" e ON e."id" = r."eventId"
+       JOIN "TicketCategory" t ON t."id" = r."ticketCategoryId"
+       WHERE e."organizationId" = $1
+       ORDER BY r."createdAt" DESC
+       LIMIT 10`,
+      [orgId]
+    );
 
     res.json({
       stats: {

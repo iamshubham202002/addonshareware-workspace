@@ -1,6 +1,6 @@
 import { Router, Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
-import { prisma } from '../config/prisma.js';
+import { query } from '../db/client.js';
 import { requireOrg, signToken } from '../middleware/auth.js';
 import { uploadImage } from '../middleware/upload.js';
 import { orgLoginSchema, orgRegisterSchema } from '../utils/validation.js';
@@ -12,6 +12,18 @@ const COOKIE_OPTIONS = {
   sameSite: 'lax' as const,
   secure: process.env.NODE_ENV === 'production',
   maxAge: 7 * 24 * 60 * 60 * 1000,
+};
+
+type OrganizationRow = {
+  id: string;
+  name: string;
+  email: string;
+  phone: string;
+  passwordHash: string;
+  logoUrl: string | null;
+  description: string;
+  isActive: boolean;
+  createdAt: Date;
 };
 
 router.post('/register', uploadImage.single('logo'), async (req: Request, res: Response) => {
@@ -26,7 +38,10 @@ router.post('/register', uploadImage.single('logo'), async (req: Request, res: R
     }
 
     const { name, email, phone, password, description } = parsed.data;
-    const existing = await prisma.organization.findUnique({ where: { email } });
+    const [existing] = await query<{ id: string }>(
+      'SELECT "id" FROM "Organization" WHERE "email" = $1',
+      [email]
+    );
     if (existing) {
       res.status(409).json({ error: 'An organization with this email already exists.' });
       return;
@@ -35,26 +50,14 @@ router.post('/register', uploadImage.single('logo'), async (req: Request, res: R
     const passwordHash = await bcrypt.hash(password, 10);
     const logoUrl = req.file ? `/uploads/${req.file.filename}` : null;
 
-    const org = await prisma.organization.create({
-      data: {
-        name,
-        email,
-        phone,
-        passwordHash,
-        description,
-        logoUrl,
-      },
-      select: {
-        id: true,
-        name: true,
-        email: true,
-        phone: true,
-        logoUrl: true,
-        description: true,
-        isActive: true,
-        createdAt: true,
-      },
-    });
+    const [org] = await query<Omit<OrganizationRow, 'passwordHash'>>(
+      `INSERT INTO "Organization" (
+        "id", "name", "email", "phone", "passwordHash", "description", "logoUrl", "updatedAt"
+       ) VALUES (gen_random_uuid()::text, $1, $2, $3, $4, $5, $6, NOW())
+       RETURNING "id", "name", "email", "phone", "logoUrl", "description", "isActive", "createdAt"`,
+      [name, email, phone, passwordHash, description, logoUrl]
+    );
+    if (!org) throw new Error('Organization insert returned no row.');
 
     const token = signToken({ sub: org.id, role: 'ORG', email: org.email });
     res.cookie('org_token', token, COOKIE_OPTIONS);
@@ -74,7 +77,10 @@ router.post('/login', async (req: Request, res: Response) => {
     }
 
     const { email, password } = parsed.data;
-    const org = await prisma.organization.findUnique({ where: { email } });
+    const [org] = await query<OrganizationRow>(
+      'SELECT * FROM "Organization" WHERE "email" = $1',
+      [email]
+    );
 
     if (!org) {
       res.status(401).json({ error: 'Invalid email or password.' });
@@ -121,19 +127,11 @@ router.post('/logout', (_req: Request, res: Response) => {
 });
 
 router.get('/me', requireOrg, async (req: Request, res: Response) => {
-  const org = await prisma.organization.findUnique({
-    where: { id: req.org!.id },
-    select: {
-      id: true,
-      name: true,
-      email: true,
-      phone: true,
-      logoUrl: true,
-      description: true,
-      isActive: true,
-      createdAt: true,
-    },
-  });
+  const [org] = await query<Omit<OrganizationRow, 'passwordHash'>>(
+    `SELECT "id", "name", "email", "phone", "logoUrl", "description", "isActive", "createdAt"
+     FROM "Organization" WHERE "id" = $1`,
+    [req.org!.id]
+  );
   res.json({ organization: org });
 });
 
@@ -148,26 +146,28 @@ router.put(
         phone?: string;
         description?: string;
       };
-      const updates: Record<string, string> = {};
-      if (name && name.trim().length >= 2) updates.name = name.trim();
-      if (phone && phone.trim().length >= 7) updates.phone = phone.trim();
-      if (description && description.trim().length >= 10) updates.description = description.trim();
-      if (req.file) updates.logoUrl = `/uploads/${req.file.filename}`;
+      const updates: Array<[string, string]> = [];
+      if (name && name.trim().length >= 2) updates.push(['name', name.trim()]);
+      if (phone && phone.trim().length >= 7) updates.push(['phone', phone.trim()]);
+      if (description && description.trim().length >= 10) {
+        updates.push(['description', description.trim()]);
+      }
+      if (req.file) updates.push(['logoUrl', `/uploads/${req.file.filename}`]);
 
-      const updated = await prisma.organization.update({
-        where: { id: req.org!.id },
-        data: updates,
-        select: {
-          id: true,
-          name: true,
-          email: true,
-          phone: true,
-          logoUrl: true,
-          description: true,
-          isActive: true,
-          createdAt: true,
-        },
-      });
+      const values: string[] = [];
+      const setClause = updates
+        .map(([column, value], index) => {
+          values.push(value);
+          return `"${column}" = $${index + 1}`;
+        })
+        .concat(['"updatedAt" = NOW()'])
+        .join(', ');
+      values.push(req.org!.id);
+      const [updated] = await query<Omit<OrganizationRow, 'passwordHash'>>(
+        `UPDATE "Organization" SET ${setClause} WHERE "id" = $${values.length}
+         RETURNING "id", "name", "email", "phone", "logoUrl", "description", "isActive", "createdAt"`,
+        values
+      );
       res.json({ organization: updated });
     } catch (err) {
       console.error('Org profile update error:', err);
